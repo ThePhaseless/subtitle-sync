@@ -1,0 +1,11 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["local>ThePhaseless/renovate-config"],
+  "packageRules": [
+    {
+      "description": "CI has neither the models nor a GPU, so it cannot show that an update still works: review every one.",
+      "matchManagers": ["pip_requirements", "dockerfile", "github-actions"],
+      "automerge": false
+    }
+  ]
+}
