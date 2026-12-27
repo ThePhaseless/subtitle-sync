@@ -1,27 +1,24 @@
 # subtitle-sync
 
-Sits between [Bazarr](https://www.bazarr.media) and LAPSE, and retimes the subtitles LAPSE is unsure about by matching what the lines mean. The reference can be in a different language than the subtitle.
+Retimes the subtitles [Bazarr](https://www.bazarr.media) downloads to the speech in the video, by matching what the lines mean. The subtitle can be in a different language than the speech.
 
 ## How it works
 
-subtitle-sync speaks LAPSE's API, so Bazarr uses it in place of the LAPSE address.
+subtitle-sync speaks LAPSE's HTTP API, so choose LAPSE as the sync engine in Bazarr and give it this service's address.
 
-1. It forwards each request to LAPSE. When LAPSE answers `solid`, that answer goes back to Bazarr unchanged.
-2. Otherwise it looks for a full text subtitle track inside the video and takes its times as correct.
-3. If the video has no such track, it transcribes the audio in the original language, which it asks Sonarr or Radarr for (one of them is enough). The transcript is only a timing reference: it never appears in a response, a log or a file.
-4. It pairs the subtitle's lines with the reference lines by meaning, works out the shift, the speed and the cuts, and changes only the time stamps. The service checks that everything else in the file is byte for byte the same before it answers.
-
-When the match is not good enough, the answer is `unsure` with the reason, and Bazarr leaves the file alone.
+1. It transcribes the audio in the original language, which it asks Sonarr or Radarr for (one of them is enough). The transcript is only a timing reference: it never appears in a response, a log or a file.
+2. It pairs the subtitle's lines with the transcript by meaning, works out the shift, the speed and the cuts, and changes only the time stamps. The service checks that everything else in the file is byte for byte the same before it answers.
+3. It compares the old and the new times with the spoken words. The original comes back unless the measured agreement with the spoken words rises by at least .03 over the whole file and falls by no more than .08 in any checked 5-minute section (one starts every 2.5 minutes).
+4. When it leaves a file alone, the answer is `unsure` with the reason. That is also the answer for a subtitle that is already in sync.
 
 ## Running it
 
 The image is `ghcr.io/thephaseless/subtitle-sync:main`, for `linux/amd64`. It listens on port 8080 and runs as uid 1000. The root file system can be read-only as long as `/tmp` is writable.
 
-Mount the media at the same path that Bazarr, LAPSE, Sonarr and Radarr use. Read-only is enough.
+Mount the media at the same path that Bazarr, Sonarr and Radarr use. Read-only is enough.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `LAPSE_URL` | | Base URL of LAPSE |
 | `MODELS` | | Directory with the downloaded models |
 | `SONARR_URL` | `http://sonarr:8989` | Used to look up the original language of a series |
 | `SONARR_API_KEY` | | |
@@ -50,22 +47,25 @@ A second run skips the files that are already there. Run the script again after 
 One line per request, without any subtitle text:
 
 ```text
-LAPSE_SOLID file="..." video="..."
-RETIMED file="..." video="..." reference="embedded track 2 (eng)" pairs=480 share=0.53 parts=2 seconds=94
-UNRESOLVED file="..." video="..." lapse="unsure: ..." why="only 12 matching lines" seconds=61
+RETIMED file="..." video="..." pairs=480 share=0.53 parts=2 seconds=94
+UNRESOLVED file="..." video="..." why="only 12 matching lines" seconds=61
 ```
 
 `pairs` is the number of matched lines, `share` is the part of the subtitle's lines that agree with the result, and `parts` is the number of pieces with their own shift.
 
 ## Limits
 
-- Only `.srt` files are retimed. For other formats you get LAPSE's own answer, and the same goes for requests that name a reference file or a track.
+- Only `.srt` files are retimed. Other formats, and requests that name a reference file or a subtitle track, get `unsure`. A chosen audio track is ignored: the service always uses the original language.
 - A file that needs more than 7 jumps stays unresolved. So does one with a timing line that cannot be read.
 - In accepted files with 6 or 7 jumps, up to about 3% of the lines, those around the cuts, can still be off.
 - In a file of up to about 80 lines with two or more cuts, a section with only a few matching lines can get its neighbour's shift. The service refuses the file when fewer than half of the matching lines agree with the result, but a smaller error can get through.
-- An embedded track counts as correct. If its own times are wrong, the subtitle gets the same error.
+- The check of the new times cannot see everything:
+  - A stretch that was in sync and becomes wrong is usually caught when it is 5 minutes long (placed 4 s wrong: 21 of 22 test files, 1 s wrong: 18 of 22), and less often when it is shorter (1 minute, 4 s wrong: 13 of 22).
+  - A stretch that was already out of sync can stay wrong or get worse while the rest of the file is repaired, because its agreement cannot fall much further.
+  - An error in the transcript's own word times is invisible.
 - Transcription covers English, French, German, Italian, Spanish, Portuguese, Greek, Dutch, Polish, Chinese, Japanese, Korean, Vietnamese and Arabic. A video with several audio tracks needs language tags on them.
-- One file is retimed at a time. Other requests wait.
+- Every request needs a transcription. A 4K film took about 25 minutes, and a job is stopped after 50.
+- One file is retimed at a time. Other requests wait, and Bazarr counts the wait: it gives up 60 minutes after it sent a request, and that file stays as it was. Keep **Concurrent Syncs** at 1 (the default) in Bazarr's subtitle settings. With three 4K films at once, the third would not finish.
 
 ## Tests
 

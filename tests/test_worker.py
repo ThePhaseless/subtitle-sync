@@ -27,10 +27,6 @@ def stream(index, kind, codec="", language=None, title=None, **disposition):
     return {"index": index, "codec_type": kind, "codec_name": codec, "disposition": disposition, "tags": tags}
 
 
-def subtitles(index, title=None, codec="subrip", language="eng", **disposition):
-    return stream(index, "subtitle", codec, language, title, **disposition)
-
-
 def audio(index, language=None, title=None, **disposition):
     return stream(index, "audio", "aac", language, title, **disposition)
 
@@ -63,10 +59,10 @@ class Job(unittest.TestCase):
         self.dialogue = test_timefit.dialogue(1)
         self.subtitle = to_srt(test_timefit.damaged(self.dialogue, lambda t: t + SHIFT))
         self.streams = [stream(0, "video", "h264"), audio(1, "eng")]
-        self.files = {}  # stream index -> content of the embedded track
+        self.packets = []  # what ffprobe says about the first packet of the audio track
         self.items = {"sonarr": [SERIES], "radarr": []}
         self.words, self.error = to_words(self.dialogue), None
-        self.commands, self.ffmpeg_exit = [], 0
+        self.commands = []
 
         session = mock.MagicMock()
         session.__enter__.return_value.run.side_effect = self.speech_model
@@ -86,13 +82,8 @@ class Job(unittest.TestCase):
 
     def command(self, command, **_):
         self.commands.append(command[0])
-        if command[0] == "ffprobe":
-            return types.SimpleNamespace(returncode=0, stdout=json.dumps({"streams": self.streams}).encode())
-        for i, argument in enumerate(command):
-            if argument == "-map":
-                with open(command[i + 4], "wb") as file:
-                    file.write(self.files[int(command[i + 1].removeprefix("0:"))])
-        return types.SimpleNamespace(returncode=self.ffmpeg_exit)
+        return types.SimpleNamespace(returncode=0, stdout=json.dumps(
+            {"packets": self.packets} if "-read_intervals" in command else {"streams": self.streams}).encode())
 
     def api(self, request, timeout):
         items = self.items["sonarr" if "sonarr" in request.full_url else "radarr"]
@@ -117,7 +108,7 @@ class Job(unittest.TestCase):
         return json.loads(out.getvalue())
 
     def assert_restored(self, result):
-        self.assertEqual(set(result), {"times", "offset_ms", "ratio", "parts", "pairs", "share", "source"})
+        self.assertEqual(set(result), {"times", "offset_ms", "ratio", "parts", "pairs", "share"})
         self.assertTrue(all(type(ms) is int for pair in result["times"] for ms in pair))
         error = [abs(new[0] / 1000 - cue[0]) for new, cue in zip(result["times"], self.dialogue, strict=True)]
         self.assertGreaterEqual(np.mean(np.array(error) < .5), .95)
@@ -125,52 +116,6 @@ class Job(unittest.TestCase):
     def assert_refused(self, result, reason):
         self.assertEqual(list(result), ["why"])
         self.assertRegex(result["why"], reason)
-
-
-class Embedded(Job):
-    def test_fuller_track_wins_and_nothing_is_transcribed(self):
-        self.streams += [subtitles(2), subtitles(3, language="fre")]
-        self.files = {2: to_srt(self.dialogue[:250]), 3: to_srt(self.dialogue)}
-        result = self.run_worker()
-        self.assert_restored(result)
-        self.assertEqual(result["source"], "embedded track 3 (fre)")
-        self.assertEqual(self.commands, ["ffprobe", "ffmpeg"])
-        self.read_audio.assert_not_called()
-
-    def test_times_come_back_in_file_order(self):
-        self.streams.append(subtitles(2))
-        self.files = {2: to_srt(self.dialogue)}
-        self.dialogue[10], self.dialogue[300] = self.dialogue[300], self.dialogue[10]
-        self.subtitle = to_srt(test_timefit.damaged(self.dialogue, lambda t: t + SHIFT))
-        self.assert_restored(self.run_worker())
-
-    def test_track_that_does_not_match_is_refused_without_transcription(self):
-        self.streams.append(subtitles(2))
-        self.files = {2: to_srt(test_timefit.dialogue(2))}
-        self.assert_refused(self.run_worker(), "matching lines")
-        self.read_audio.assert_not_called()
-
-    def test_failed_extraction_is_refused_without_transcription(self):
-        self.streams.append(subtitles(2))
-        self.files, self.ffmpeg_exit = {2: b""}, 1
-        self.assert_refused(self.run_worker(), "embedded")
-        self.read_audio.assert_not_called()
-
-    def test_short_track_leads_to_transcription(self):
-        self.streams.append(subtitles(2))
-        self.files = {2: to_srt(self.dialogue[:30])}
-        self.assertEqual(self.run_worker()["source"], "transcript")
-
-    def test_no_embedded_leads_to_transcription(self):
-        self.streams.append(subtitles(2))
-        self.assertEqual(self.run_worker(no_embedded=True)["source"], "transcript")
-        self.assertEqual(self.commands, ["ffprobe"])
-
-    def test_text_tracks(self):
-        good = [subtitles(3, "English"), subtitles(4, codec="ass"), subtitles(5, "SDH", codec="mov_text")]
-        bad = [audio(1), subtitles(6, forced=1), subtitles(7, "Signs & Songs"), subtitles(8, codec="hdmv_pgs_subtitle"),
-               subtitles(9, "Director's Commentary"), subtitles(10, comment=1), subtitles(11, "Wymuszone")]
-        self.assertEqual(worker.text_tracks(bad + good), good)
 
 
 class BadRequest(Job):
@@ -189,10 +134,44 @@ class BadRequest(Job):
 
 class Transcription(Job):
     def test_transcript_is_the_reference_and_stays_inside(self):
-        result = self.run_worker()  # run_worker checks that the marker word is not in the output
-        self.assert_restored(result)
-        self.assertEqual(result["source"], "transcript")
+        self.assert_restored(self.run_worker())  # run_worker checks that the marker word is not in the output
         self.assertEqual(self.run_speech.call_args.kwargs, {"language": "en", "timestamps": "word"})
+
+    def test_times_come_back_in_file_order(self):
+        self.dialogue[10], self.dialogue[300] = self.dialogue[300], self.dialogue[10]
+        self.subtitle = to_srt(test_timefit.damaged(self.dialogue, lambda t: t + SHIFT))
+        self.assert_restored(self.run_worker())
+
+    def test_transcript_that_does_not_match_is_refused(self):
+        self.words = to_words(test_timefit.dialogue(2))
+        self.assert_refused(self.run_worker(), "matching lines")
+
+    def test_good_subtitle_stays_as_it_is(self):
+        self.subtitle = to_srt(self.dialogue)
+        self.streams.append(stream(2, "subtitle", "subrip", "eng"))  # embedded tracks are not a reference
+        self.assert_refused(self.run_worker(), "clearly better")
+        self.assertEqual(set(self.commands), {"ffprobe"})
+
+    def test_late_audio_moves_the_words(self):
+        self.streams[0]["start_time"], self.streams[1]["start_time"] = "0.500000", "2.500000"
+        self.assertAlmostEqual(self.run_worker()["offset_ms"], round((2 - SHIFT) * 1000), delta=20)
+
+    def test_audio_that_starts_after_the_probe_window_moves_the_words(self):
+        self.streams[0]["start_time"] = self.streams[1]["start_time"] = "1.400000"  # filled in by ffprobe, not measured
+        self.packets = [{"pts_time": "3.400000"}]
+        self.assertAlmostEqual(self.run_worker()["offset_ms"], round((2 - SHIFT) * 1000), delta=20)
+
+    def test_late_start(self):
+        late, unknown = {**audio(1), "start_time": "2.500000"}, audio(2)
+        video = {**stream(0, "video"), "start_time": "0.500000"}
+        early = {**stream(3, "subtitle"), "start_time": "0.000000"}
+        self.assertEqual(worker.late_start("/v.mkv", [video, late, early], 1), 2)
+        self.assertEqual(worker.late_start("/v.mkv", [video, late, unknown], 1), 2.5)
+        self.assertEqual(worker.late_start("/v.mkv", [video, late, unknown], 2), 0)
+        self.packets = [{}]  # a packet without a time
+        self.assertEqual(worker.late_start("/v.mkv", [video, late], 1), 2)
+        self.packets = [{"pts_time": "2.479000"}]  # samples that the decoder drops
+        self.assertEqual(worker.late_start("/v.mkv", [video, late], 1), 2)
 
     def test_original_language_is_picked_over_the_first_track(self):
         self.streams[1:] = [audio(1, "rus", default=1), audio(2, "eng", "Commentary"), audio(3, "eng")]
@@ -244,7 +223,7 @@ class Transcription(Job):
 
     def test_cues_of(self):
         def words(*items):
-            return [types.SimpleNamespace(text=text, t0_ms=start, t1_ms=end) for start, end, text in items]
+            return [(start / 1000, end / 1000, text) for start, end, text in items]
 
         self.assertEqual(
             worker.cues_of(words((0, 100, "One"), (100, 200, "two."), (250, 300, "Three"), (1100, 1200, "four"),
@@ -252,6 +231,15 @@ class Transcription(Job):
             [(0, .2, "One two."), (.25, .3, "Three"), (1.1, 1.3, "four 五。"), (1.3, 1.4, "six")])
         long = worker.cues_of(words(*((i * 100, i * 100 + 100, "abcdefghi") for i in range(20))))
         self.assertEqual([len(re.findall("abc", cue[2])) for cue in long], [8, 8, 4])
+
+
+class Audio(unittest.TestCase):
+    def test_ffmpeg_does_not_pad_the_start(self):  # with first_pts it would do so again at every format change
+        done = types.SimpleNamespace(returncode=0, stdout=np.zeros(3, np.float32).tobytes())
+        with mock.patch.object(worker.subprocess, "run", return_value=done) as run:
+            self.assertEqual(len(worker.read_audio("/v.mkv", 1)), 3)
+        command = run.call_args.args[0]
+        self.assertEqual(command[command.index("-af") + 1], "aresample=async=1")
 
 
 if __name__ == "__main__":

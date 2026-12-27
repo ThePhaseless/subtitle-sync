@@ -146,6 +146,34 @@ class Retime(unittest.TestCase):
             self.assertEqual(cut, 52.5)
 
 
+class Check(unittest.TestCase):
+    speech = [cue[:2] for cue in dialogue(1)]
+
+    def moved(self, shift):
+        return [(start + shift(start), end + shift(start)) for start, end in self.speech]
+
+    def test_repair_is_accepted(self):
+        for name, old in {"shift": self.moved(lambda t: 2), "before zero": self.moved(lambda t: -20),
+                          "cut": self.moved(lambda t: 4 if t > 900 else 0)}.items():
+            with self.subTest(name):
+                timefit.check(self.speech, old, self.speech)
+        timefit.check(self.speech[:40], self.moved(lambda t: 2)[:40], self.speech[:40])  # shorter than one section
+
+    def test_no_clear_gain_is_refused(self):
+        late = self.moved(lambda t: 2)
+        for name, old, new in (("same", self.speech, self.speech), ("worse", self.speech, late),
+                               ("still wrong", late, self.moved(lambda t: 2.01)), ("no speech", late, late)):
+            with self.subTest(name), self.assertRaisesRegex(timefit.Unsure, "clearly better"):
+                timefit.check([(0, 1)] if name == "no speech" else self.speech, old, new)
+
+    def test_one_worse_section_is_refused(self):
+        end = self.speech[-1][1]
+        for name, first, last in (("start", 0, 300), ("middle", 700, 1000), ("end", end - 300, end)):
+            with self.subTest(name), self.assertRaisesRegex(timefit.Unsure, "a part of the file"):
+                timefit.check(self.speech, self.moved(lambda t: 0 if first <= t <= last else 2),
+                              self.moved(lambda t: 4 if first <= t <= last else 0))
+
+
 STAMP = re.compile(rb"\d+:\d\d:\d\d[,.]\d{1,3}")
 
 FIXTURES = {
