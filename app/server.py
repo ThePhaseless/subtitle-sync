@@ -6,6 +6,7 @@ import base64
 import contextlib
 import http.server
 import json
+import logging
 import os
 import pathlib
 import signal
@@ -15,13 +16,17 @@ import tempfile
 import threading
 import time
 
+import logs
 import srt
 
 MAX_BODY = 20 * 1024 * 1024  # same as LAPSE
 WORKER = str(pathlib.Path(__file__).with_name("worker.py"))
 WORKER_TIMEOUT = 3000  # a 4K film took 1471 s; Bazarr gives up after 3600 s
 
+LEVELS = {0: logging.INFO, 2: logging.WARNING}  # by the exit code of the worker; anything else is an error
+
 worker_lock = threading.Lock()
+log = logging.getLogger("subtitle-sync")
 
 
 class ClientGone(Exception):
@@ -29,61 +34,75 @@ class ClientGone(Exception):
 
 
 class Failed(Exception):
-    """The subtitle was not retimed; the message is the reason."""
+    """The subtitle was not retimed; the message is the reason. An error is a fault of this service."""
+
+    def __init__(self, reason, level=logging.ERROR):
+        super().__init__(reason)
+        self.level = level
 
 
-def run_worker(body, heartbeat):
+def run_worker(body, file, heartbeat):
     """Return the worker's exit code and output. Call heartbeat every second; when it raises, the worker is killed."""
     while not worker_lock.acquire(timeout=1):
         heartbeat()
     try:
         deadline = time.monotonic() + WORKER_TIMEOUT
+        output_level = logging.ERROR  # of what the worker prints besides its answer
         # The worker's temporary files go into a directory made here, because a killed worker cannot remove them.
         with (tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory,
-              subprocess.Popen([sys.executable, WORKER], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+              open(f"{directory}/stderr", "w+b") as stderr,
+              subprocess.Popen([sys.executable, WORKER], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
                                start_new_session=True, env={**os.environ, "TMPDIR": directory}) as worker):
             try:
                 while True:
                     try:
                         output, _ = worker.communicate(body, timeout=1)
+                        output_level = LEVELS.get(worker.returncode, logging.ERROR)
                         return worker.returncode, output
                     except subprocess.TimeoutExpired:
                         body = None  # communicate takes the input only once
                     if time.monotonic() > deadline:
-                        raise Failed(f"the worker took longer than {WORKER_TIMEOUT} s")
+                        raise Failed("worker timeout")
                     heartbeat()
+            except ClientGone:
+                output_level = logging.INFO
+                raise
             finally:
                 # The whole group, because ffmpeg is a child of the worker.
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(worker.pid, signal.SIGKILL)
+                stderr.seek(0)
+                if printed := stderr.read().decode(errors="replace"):
+                    # Its libraries print a lot for every file, so show it only when something is wrong.
+                    level = logging.DEBUG if output_level == logging.INFO else output_level
+                    log.log(level, "worker output", extra={"fields": {"file": file, "output": printed}})
     finally:
         worker_lock.release()
 
 
-def retime(body, subtitle, heartbeat):
+def retime(body, request, heartbeat):
     """Return (result, new subtitle) or raise Failed. Only the known fields of the worker's answer are used."""
     try:
-        raw = base64.b64decode(subtitle, validate=True)
+        raw = base64.b64decode(request.get("subtitle"), validate=True)
     except (TypeError, ValueError):
-        raise Failed("the subtitle is not valid base64") from None
+        raise Failed("invalid base64", logging.WARNING) from None
     try:
-        code, output = run_worker(body, heartbeat)
+        code, output = run_worker(body, request.get("filename"), heartbeat)
     except OSError as e:
-        raise Failed(f"the worker did not start: {e}") from None
+        raise Failed(f"worker not started: {e}") from None
     # These errors can quote the output, and the output must not reach a log or a response.
-    unusable = Failed(f"the worker exited with {code}" if code else "the worker gave no usable answer")
+    unusable = Failed(f"worker exit code {code}" if code else "invalid worker output")
     try:
         answer = json.loads(output)
         why = answer.get("why")
         if why is None:
             times = [(int(start), int(end)) for start, end in answer["times"]]
             result = {"offset_ms": int(answer["offset_ms"]), "ratio": float(answer["ratio"]),
-                      "parts": int(answer["parts"]), "pairs": int(answer["pairs"]),
-                      "share": float(answer["share"])}
+                      "parts": int(answer["parts"])}
     except (AttributeError, KeyError, OverflowError, TypeError, ValueError):
         raise unusable from None
     if why is not None:
-        raise Failed(str(why))
+        raise Failed(str(why), LEVELS.get(code, logging.ERROR))
     if code:
         raise unusable
     try:
@@ -92,16 +111,12 @@ def retime(body, subtitle, heartbeat):
         raise Failed(str(e)) from None
 
 
-def log(event, **fields):
-    print(event, *(f"{name}={json.dumps(value, ensure_ascii=False)}" for name, value in fields.items()), flush=True)
-
-
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = 30  # for a client that stops in the middle of its request
 
     def log_message(self, *args):
-        pass  # one line per sync is written by log()
+        pass  # sync() logs one line per request
 
     def do_GET(self):
         if self.path != "/api/version":
@@ -131,30 +146,29 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def sync(self, body, request):
         began = time.monotonic()
-        name = {"file": request.get("filename"), "video": request.get("video")}
         self.streaming = False
 
-        def unresolved(why):
-            log("UNRESOLVED", **name, why=why, seconds=round(time.monotonic() - began))
+        def done(level, message, **fields):
+            log.log(level, message, extra={"fields": {"file": request.get("filename"), **fields,
+                                                      "duration_s": round(time.monotonic() - began)}})
 
         try:
             try:
                 if not (request.get("video") and str(request.get("filename")).lower().endswith(".srt")
                         and request.get("reference") is None and request.get("sub_track") is None):
-                    raise Failed("only an .srt file with a video and without a chosen reference is retimed")
-                result, subtitle = retime(body, request.get("subtitle"), lambda: self.send(b"\n"))
+                    raise Failed("unsupported request", logging.INFO)
+                result, subtitle = retime(body, request, lambda: self.send(b"\n"))
             except Failed as e:
-                done = {"verdict": "unsure", "offset_ms": 0, "ratio": 1.0, "parts": 1, "why": str(e)}
-                self.finish_stream(json.dumps({"done": done, "subtitle": None}).encode() + b"\n")
-                return unresolved(str(e))
-            pairs, share = result.pop("pairs"), result.pop("share")
+                self.finish_stream(json.dumps({
+                    "done": {"verdict": "unsure", "offset_ms": 0, "ratio": 1.0, "parts": 1, "why": str(e)},
+                    "subtitle": None}).encode() + b"\n")
+                return done(e.level, "failed" if e.level == logging.ERROR else "skipped", reason=str(e))
             self.finish_stream(json.dumps({
                 "done": {"verdict": "solid", **result, "why": None, "reference": "transcript"},
                 "subtitle": base64.b64encode(subtitle).decode()}).encode() + b"\n")
-            log("RETIMED", **name, pairs=pairs, share=round(share, 2), parts=result["parts"],
-                seconds=round(time.monotonic() - began))
+            done(logging.INFO, "synced", offset_ms=result["offset_ms"], parts=result["parts"])
         except ClientGone:
-            unresolved("the client left")
+            done(logging.WARNING, "cancelled", reason="client disconnected")
 
     def answer(self, status, body):
         """Send a whole response that is not a stream."""
@@ -188,4 +202,5 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     sys.stdout.reconfigure(errors="backslashreplace")  # a file name can hold characters that cannot be printed
+    logs.setup(sys.stdout, os.environ.get("LOG_FORMAT"), os.environ.get("LOG_LEVEL"))
     http.server.ThreadingHTTPServer(("", 8080), Handler).serve_forever()

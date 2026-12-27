@@ -24,6 +24,8 @@ Mount the media at the same path that Bazarr, Sonarr and Radarr use. Read-only i
 | `SONARR_API_KEY` | | |
 | `RADARR_URL` | `http://radarr:7878` | Used to look up the original language of a film |
 | `RADARR_API_KEY` | | |
+| `LOG_FORMAT` | `text` | `text` for coloured lines, `json` for one JSON object per line |
+| `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR` |
 
 Transcription needs a GPU with Vulkan (pass `/dev/dri` to the container). Everything else runs on the CPU. Loading the LaBSE model takes about 3.3 GB of memory for a moment, then about 2.1 GB until the job ends.
 
@@ -44,14 +46,30 @@ A second run skips the files that are already there. Run the script again after 
 
 ## Log
 
-One line per request, without any subtitle text:
+One line per request, without any subtitle text. By default the lines are coloured text for people:
 
 ```text
-RETIMED file="..." video="..." pairs=480 share=0.53 parts=2 seconds=94
-UNRESOLVED file="..." video="..." why="only 12 matching lines" seconds=61
+22:16:12 INFO    synced    file="film.pl.srt" offset_ms=-1951 parts=1 duration_s=179
+22:18:03 INFO    skipped   file="film.en.srt" reason="no improvement: 0.612 -> 0.608" duration_s=92
+22:18:04 WARNING skipped   file="film.de.srt" reason="video not found" duration_s=0
 ```
 
-`pairs` is the number of matched lines, `share` is the part of the subtitle's lines that agree with the result, and `parts` is the number of pieces with their own shift.
+With `LOG_FORMAT=json`, each of them is a JSON object with the same fields:
+
+```json
+{"time": "2026-01-01T22:16:12.480Z", "level": "INFO", "msg": "synced", "file": "film.pl.srt", "offset_ms": -1951, "parts": 1, "duration_s": 179}
+```
+
+| Level | Meaning |
+| --- | --- |
+| `INFO` | `synced`: the subtitle got new times. `skipped`: it stays as it was. |
+| `WARNING` | `skipped`: a problem with the video, the subtitle, Sonarr or Radarr. `cancelled`: the client left. |
+| `ERROR` | `failed`: a fault of the service. |
+| `DEBUG` | What the worker printed, for every request. |
+
+For `WARNING` and `ERROR`, a `worker output` line with everything the worker printed comes first, if there is any. It appears only when the worker has ended.
+
+`offset_ms` is the median shift, and `parts` is the number of pieces with their own shift.
 
 ## Limits
 

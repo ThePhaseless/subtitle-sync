@@ -1,5 +1,4 @@
 import base64
-import contextlib
 import http.client
 import http.server
 import io
@@ -12,6 +11,7 @@ import time
 import unittest
 from unittest import mock
 
+import logs
 import server
 import srt
 
@@ -26,7 +26,7 @@ class ServerTest(unittest.TestCase):
         self.tmp = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.started = self.tmp / "started"
         self.log = io.StringIO()
-        self.enterContext(contextlib.redirect_stdout(self.log))
+        logs.setup(self.log, "json", "INFO")
         self.service = self.serve(server.Handler)
         self.worker(f"print({json.dumps(GOOD)!r})")
 
@@ -64,21 +64,24 @@ class ServerTest(unittest.TestCase):
         return response.status, response.read()
 
     def logged(self):
-        """The log, once every request has ended."""
+        """The log entries without their time, once every request has ended."""
         self.service.shutdown()
         self.service.server_close()
-        return self.log.getvalue()
+        entries = [json.loads(line) for line in self.log.getvalue().splitlines()]
+        for entry in entries:
+            del entry["time"]
+        return entries
 
-    def assert_unresolved(self, raw, why):
+    def assert_left_alone(self, raw, why, level="ERROR", msg="failed"):
         message = json.loads(raw.strip().splitlines()[-1])
         self.assertIsNone(message["subtitle"])
         self.assertEqual(message["done"]["verdict"], "unsure")
         self.assertIn(why, message["done"]["why"])
-        log = self.logged()
-        self.assertEqual(log.count("\n"), 1)
-        self.assertTrue(log.startswith('UNRESOLVED file="a.pl.srt" video="/media/a b.mkv" why="'), log)
-        self.assertIn(why, log)
-        return message["done"]
+        *before, last = self.logged()
+        self.assertGreaterEqual(last.pop("duration_s"), 0)
+        self.assertEqual(last, {"level": level, "msg": msg, "file": "a.pl.srt", "reason": message["done"]["why"]})
+        self.assertEqual({entry["msg"] for entry in before} - {"worker output"}, set())
+        return message["done"], before
 
     def test_retimed_and_the_text_stays(self):
         status, raw, body = self.post(audio_track=0)  # accepted and ignored
@@ -90,8 +93,9 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(srt.CUE.sub(b"", out), srt.CUE.sub(b"", SUBTITLE))
         self.assertEqual([[start, end] for start, end, _ in srt.parse(out)], TIMES)
         self.assertEqual(self.started.read_text(), body.decode())
-        self.assertRegex(self.logged(), r'^RETIMED file="a.pl.srt" video="/media/a b.mkv" '
-                         r'pairs=480 share=0.53 parts=2 seconds=\d+\n$')
+        entry, = self.logged()
+        self.assertGreaterEqual(entry.pop("duration_s"), 0)
+        self.assertEqual(entry, {"level": "INFO", "msg": "synced", "file": "a.pl.srt", "offset_ms": 500, "parts": 2})
 
     def test_transcript_never_leaves(self):
         extra = {"transcript": "LEAKWORD", "subtitle": "LEAKWORD"}
@@ -107,31 +111,53 @@ class ServerTest(unittest.TestCase):
                 self.worker(f"print({output if isinstance(output, str) else json.dumps(output)!r})")
                 self.assertNotIn(b"LEAKWORD", self.post()[1])
                 self.assertNotIn("LEAKWORD", self.log.getvalue())
-        self.assertNotIn("LEAKWORD", self.logged())
+        self.assertNotIn("LEAKWORD", str(self.logged()))
 
     def test_worker_reason_is_passed_on(self):
-        self.worker("""print('{"why": "only 12 matching lines"}')""")
-        done = self.assert_unresolved(self.post()[1], "only 12 matching lines")
+        self.worker("""print("noise", file=sys.stderr); print('{"why": "too few matches: 12"}')""")
+        done, before = self.assert_left_alone(self.post()[1], "too few matches: 12", "INFO", "skipped")
         self.assertEqual(done, {"verdict": "unsure", "offset_ms": 0, "ratio": 1.0, "parts": 1,
-                                "why": "only 12 matching lines"})
+                                "why": "too few matches: 12"})
+        self.assertEqual(before, [])  # what the worker's libraries print is only for failures
+
+    def test_worker_warning(self):
+        self.worker("""print("No such device", file=sys.stderr); print('{"why": "video unreadable"}'); sys.exit(2)""")
+        _, before = self.assert_left_alone(self.post()[1], "video unreadable", "WARNING", "skipped")
+        self.assertEqual(before, [{"level": "WARNING", "msg": "worker output", "file": "a.pl.srt",
+                                   "output": "No such device\n"}])
+
+    def test_unexpected_worker_error_comes_with_its_output(self):
+        self.worker("""print("Traceback", file=sys.stderr); print('{"why": "KeyError: 1"}'); sys.exit(1)""")
+        _, before = self.assert_left_alone(self.post()[1], "KeyError: 1")
+        self.assertEqual(before, [{"level": "ERROR", "msg": "worker output", "file": "a.pl.srt",
+                                   "output": "Traceback\n"}])
+
+    def test_debug_shows_the_output_of_every_worker(self):
+        logs.setup(self.log, "json", "DEBUG")
+        self.worker(f"print('noise', file=sys.stderr); print({json.dumps(GOOD)!r})")
+        self.post()
+        self.assertEqual(self.logged()[0], {"level": "DEBUG", "msg": "worker output", "file": "a.pl.srt",
+                                            "output": "noise\n"})
 
     def test_wrong_number_of_times(self):
         self.worker(f"print({json.dumps({**GOOD, 'times': TIMES[:1]})!r})")
-        self.assert_unresolved(self.post()[1], "1 times for 2 cues")
+        self.assert_left_alone(self.post()[1], "1 times for 2 cues")
 
     def test_worker_crash(self):
         self.worker(f"print({json.dumps(GOOD)!r}); sys.exit(3)")
-        self.assert_unresolved(self.post()[1], "the worker exited with 3")
+        self.assert_left_alone(self.post()[1], "worker exit code 3")
 
     def test_worker_garbage(self):
         self.worker("print('[1]')")
-        self.assert_unresolved(self.post()[1], "the worker gave no usable answer")
+        self.assert_left_alone(self.post()[1], "invalid worker output")
 
     def test_worker_timeout(self):
-        self.enterContext(mock.patch.object(server, "WORKER_TIMEOUT", .5))
+        self.enterContext(mock.patch.object(server, "WORKER_TIMEOUT", 2))
         name = self.tmp / "name"
-        self.worker(f"import tempfile\nopen({str(name)!r}, 'w').write(tempfile.mkdtemp())\ntime.sleep(60)")
-        self.assert_unresolved(self.post()[1], "the worker took longer than")
+        self.worker(f"import tempfile\nopen({str(name)!r}, 'w').write(tempfile.mkdtemp())\n"
+                    f"print('busy', file=sys.stderr, flush=True); time.sleep(60)")
+        _, before = self.assert_left_alone(self.post()[1], "worker timeout")
+        self.assertEqual([(entry["level"], entry["output"]) for entry in before], [("ERROR", "busy\n")])
         left = pathlib.Path(name.read_text())  # the killed worker could not remove it
         self.assertFalse(left.exists())
         self.assertNotEqual(left.parent, pathlib.Path(tempfile.gettempdir()))
@@ -145,8 +171,8 @@ class ServerTest(unittest.TestCase):
                 self.assertEqual((status, message["done"]["verdict"], message["subtitle"]), (200, "unsure", None))
                 self.assertTrue(message["done"]["why"])
         self.assertFalse(self.started.exists())
-        lines = self.logged().splitlines()
-        self.assertEqual([line.split()[0] for line in lines], ["UNRESOLVED"] * len(requests))
+        self.assertEqual([(entry["level"], entry["msg"], entry["reason"]) for entry in self.logged()],
+                         [("INFO", "skipped", "unsupported request")] * len(requests))
 
     def test_body_that_is_not_an_object(self):
         for body in (b"[]", b"{", b"\xff"):
@@ -210,7 +236,9 @@ class ServerTest(unittest.TestCase):
                 return False
 
         self.wait_for(lambda: not running(worker) and not running(child), 3)
-        self.assertIn('why="the client left"', self.logged())
+        entry, = self.logged()
+        self.assertEqual((entry["level"], entry["msg"], entry["reason"]),
+                         ("WARNING", "cancelled", "client disconnected"))
 
     def wait_for(self, condition, seconds):
         deadline = time.monotonic() + seconds

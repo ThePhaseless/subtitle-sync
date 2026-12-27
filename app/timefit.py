@@ -164,7 +164,7 @@ def retime(ref, sub, embed):
         raise Unsure("no usable lines")
     a, r = chain(us, ur, embed([u[3] for u in us]) @ embed([u[3] for u in ur]).T)
     if len(a) < MIN_PAIRS:
-        raise Unsure(f"only {len(a)} matching lines")
+        raise Unsure(f"too few matches: {len(a)}")
 
     ratio = speed(a, r)
     a = a * ratio
@@ -183,9 +183,9 @@ def retime(ref, sub, embed):
     good = sum(int((abs(r[b:e] - a[b:e] - s * a[b:e] - c) < .5).sum()) for b, e, s, c in fit)
     share = float(good / lines)
     if share < MIN_SHARE:
-        raise Unsure(f"only {share:.0%} of the lines agree")
+        raise Unsure(f"low agreement: {share:.0%} of lines")
     if good < MIN_AGREE * len(a):  # a section with too few pairs for its own piece got a neighbour's shift
-        raise Unsure(f"only {good} of {len(a)} matching lines agree")
+        raise Unsure(f"low agreement: {good} of {len(a)} matches")
 
     cuts, jumps = [], 0
     for before, after in zip(fit, fit[1:]):
@@ -204,14 +204,14 @@ def retime(ref, sub, embed):
         around = starts[(starts >= low - .01) & (starts <= high + .01)]
         cuts.append(cut_time(around, ref_starts, before, after, middle))
     if jumps > MAX_JUMPS:
-        raise Unsure(f"{jumps} jumps, more than {MAX_JUMPS}")
+        raise Unsure(f"too many jumps: {jumps}")
 
     cuts = list(np.maximum.accumulate(cuts)) if cuts else []
     chosen = [fit[bisect.bisect(cuts, start)] for start in starts]
     # Whole milliseconds, so that "later than" below still holds in the file.
     new = np.round([start * (1 + s) + c for start, (_, _, s, c) in zip(starts, chosen)], 3)
     if (np.diff(new) < -.5).any():
-        raise Unsure("lines would change order")
+        raise Unsure("line order would change")
 
     times = []
     for i, (start, end, _) in enumerate(sub):
@@ -244,10 +244,10 @@ def check(speech, old, new):
     said, before, after = mask(speech), mask(old), mask(new)
     was, now = agreement(before, said), agreement(after, said)
     if now - was < MIN_GAIN:
-        raise Unsure(f"the new times do not fit the speech clearly better: {now:.3f}, before {was:.3f}")
+        raise Unsure(f"no improvement: {was:.3f} -> {now:.3f}")
     last = max(0, size - section)  # a short section at the end would give false alarms
     for first in (*range(0, last, section // 2), last):
         part = slice(first, first + section)
         was, now = agreement(before[part], said[part]), agreement(after[part], said[part])
         if was - now > MAX_DROP:
-            raise Unsure(f"a part of the file would fit the speech worse: {now:.3f}, before {was:.3f}")
+            raise Unsure(f"section regression: {was:.3f} -> {now:.3f}")

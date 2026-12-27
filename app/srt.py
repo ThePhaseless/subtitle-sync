@@ -22,7 +22,7 @@ def parse(raw):
     # An unread cue would stay at its old time while the others move, and splice could not see it.
     unread = raw.count(b"-->") - len(cues)
     if unread:
-        raise ValueError(f"{unread} timing line{'s' if unread > 1 else ''} cannot be read")
+        raise ValueError(f"invalid timestamps: {unread}")
     try:
         raw.decode()
         encoding = "utf-8"
