@@ -4,7 +4,6 @@ import http.client
 import http.server
 import io
 import json
-import os
 import pathlib
 import socket
 import tempfile
@@ -19,41 +18,7 @@ import srt
 SUBTITLE = ("﻿1\r\n00:00:01,000 --> 00:00:02,000\r\n<i>zażółć</i>\r\n\r\n"
             "2\r\n00:00:03.000  -->  00:00:04.000\r\n42\r\n").encode()
 TIMES = [[1500, 2500], [3500, 4500]]
-GOOD = {"times": TIMES, "offset_ms": 500, "ratio": 1.0, "parts": 2, "pairs": 480, "share": .534,
-        "source": "embedded track 2 (eng)"}
-UNSURE = {"verdict": "unsure", "offset_ms": 7, "ratio": 1.0, "parts": 1, "why": "too few matches", "score": 3}
-UNSURE_LINE = json.dumps({"done": UNSURE, "subtitle": None}).encode() + b"\n"
-
-
-class FakeLapse(http.server.BaseHTTPRequestHandler):
-    """Answers with server.status and server.lines, one chunk per line, and then server.end."""
-    protocol_version = "HTTP/1.1"
-
-    def do_GET(self):
-        self.answer(b'{"version": "lapse 2.6.1"}')
-
-    def do_POST(self):
-        self.server.bodies.append(self.rfile.read(int(self.headers["Content-Length"])))
-        if self.server.status != 200:
-            return self.answer(b'{"error": "not here"}')
-        self.close_connection = True
-        self.send_response(200)
-        self.send_header("Transfer-Encoding", "chunked")
-        self.end_headers()
-        with contextlib.suppress(OSError):
-            for line in self.server.lines:
-                self.wfile.write(b"%x\r\n%s\r\n" % (len(line), line))
-            self.wfile.write(self.server.end)
-
-    def answer(self, body):
-        self.send_response(self.server.status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def log_message(self, *args):
-        pass
+GOOD = {"times": TIMES, "offset_ms": 500, "ratio": 1.0, "parts": 2, "pairs": 480, "share": .534}
 
 
 class ServerTest(unittest.TestCase):
@@ -62,10 +27,7 @@ class ServerTest(unittest.TestCase):
         self.started = self.tmp / "started"
         self.log = io.StringIO()
         self.enterContext(contextlib.redirect_stdout(self.log))
-        self.lapse = self.serve(FakeLapse)
-        self.lapse.status, self.lapse.lines, self.lapse.end, self.lapse.bodies = 200, [UNSURE_LINE], b"0\r\n\r\n", []
         self.service = self.serve(server.Handler)
-        self.enterContext(mock.patch.dict(os.environ, LAPSE_URL=f"http://127.0.0.1:{self.lapse.server_port}/"))
         self.worker(f"print({json.dumps(GOOD)!r})")
 
     def serve(self, handler):
@@ -92,11 +54,14 @@ class ServerTest(unittest.TestCase):
         body = json.dumps({"video": "/media/a b.mkv", "subtitle": base64.b64encode(SUBTITLE).decode(),
                            "filename": "a.pl.srt", "reference": None, "reference_filename": None,
                            "no_embedded": False, "audio_track": None, "sub_track": None, **changes}).encode()
+        return *self.request("POST", "/api/sync", body), body
+
+    def request(self, method, path, body=None):
         connection = http.client.HTTPConnection("127.0.0.1", self.service.server_port, timeout=20)
         self.addCleanup(connection.close)
-        connection.request("POST", "/api/sync", body)
+        connection.request(method, path, body)
         response = connection.getresponse()
-        return response.status, response.read(), body
+        return response.status, response.read()
 
     def logged(self):
         """The log, once every request has ended."""
@@ -111,37 +76,22 @@ class ServerTest(unittest.TestCase):
         self.assertIn(why, message["done"]["why"])
         log = self.logged()
         self.assertEqual(log.count("\n"), 1)
-        self.assertTrue(log.startswith('UNRESOLVED file="a.pl.srt" video="/media/a b.mkv" lapse="'), log)
+        self.assertTrue(log.startswith('UNRESOLVED file="a.pl.srt" video="/media/a b.mkv" why="'), log)
         self.assertIn(why, log)
         return message["done"]
 
-    def test_solid_passes_through_byte_for_byte(self):
-        for subtitle in (b"null", b'"QUJD"'):
-            with self.subTest(subtitle):
-                self.lapse.lines = [b"\n", b'{"progress": 40, "phase": "Listening"}\n',
-                                    b'{"done":  {"verdict": "solid", "why": null}, "subtitle": ' + subtitle + b"}\n"]
-                status, raw, body = self.post()
-                self.assertEqual((status, raw), (200, b"".join(self.lapse.lines)))
-                self.assertEqual(self.lapse.bodies[-1], body)
-        self.assertFalse(self.started.exists())
-        self.assertEqual(self.logged(), 'LAPSE_SOLID file="a.pl.srt" video="/media/a b.mkv"\n' * 2)
-
-    def test_unsure_is_retimed_and_the_text_stays(self):
-        progress = b'{"progress": 40, "phase": "Listening"}\n'
-        self.lapse.lines = [progress, UNSURE_LINE]
-        status, raw, body = self.post()
+    def test_retimed_and_the_text_stays(self):
+        status, raw, body = self.post(audio_track=0)  # accepted and ignored
         self.assertEqual(status, 200)
-        self.assertTrue(raw.startswith(progress))
-        self.assertNotIn(b"unsure", raw)
         message = json.loads(raw.strip().splitlines()[-1])
         self.assertEqual(message["done"], {"verdict": "solid", "offset_ms": 500, "ratio": 1.0, "parts": 2,
-                                           "why": None, "reference": "embedded track 2 (eng)"})
+                                           "why": None, "reference": "transcript"})
         out = base64.b64decode(message["subtitle"])
         self.assertEqual(srt.CUE.sub(b"", out), srt.CUE.sub(b"", SUBTITLE))
         self.assertEqual([[start, end] for start, end, _ in srt.parse(out)], TIMES)
         self.assertEqual(self.started.read_text(), body.decode())
         self.assertRegex(self.logged(), r'^RETIMED file="a.pl.srt" video="/media/a b.mkv" '
-                         r'reference="embedded track 2 \(eng\)" pairs=480 share=0.53 parts=2 seconds=\d+\n$')
+                         r'pairs=480 share=0.53 parts=2 seconds=\d+\n$')
 
     def test_transcript_never_leaves(self):
         extra = {"transcript": "LEAKWORD", "subtitle": "LEAKWORD"}
@@ -159,11 +109,11 @@ class ServerTest(unittest.TestCase):
                 self.assertNotIn("LEAKWORD", self.log.getvalue())
         self.assertNotIn("LEAKWORD", self.logged())
 
-    def test_worker_reason_is_added_to_the_reason_of_lapse(self):
+    def test_worker_reason_is_passed_on(self):
         self.worker("""print('{"why": "only 12 matching lines"}')""")
         done = self.assert_unresolved(self.post()[1], "only 12 matching lines")
-        self.assertEqual(done, {**UNSURE, "why": "too few matches; only 12 matching lines"})
-        self.assertIn('lapse="unsure: too few matches" why="only 12 matching lines"', self.log.getvalue())
+        self.assertEqual(done, {"verdict": "unsure", "offset_ms": 0, "ratio": 1.0, "parts": 1,
+                                "why": "only 12 matching lines"})
 
     def test_wrong_number_of_times(self):
         self.worker(f"print({json.dumps({**GOOD, 'times': TIMES[:1]})!r})")
@@ -186,64 +136,35 @@ class ServerTest(unittest.TestCase):
         self.assertFalse(left.exists())
         self.assertNotEqual(left.parent, pathlib.Path(tempfile.gettempdir()))
 
-    def test_fallback_when_lapse_fails(self):
-        failures = {
-            "error line": (200, [b'{"error": "lapse exited with 1"}\n'], b"0\r\n\r\n"),
-            "stream cut": (200, [b"\n"], b""),
-            "cut inside a line": (200, [b'{"done": {"verd'], b""),
-            "ended without a result": (200, [b"\n"], b"0\r\n\r\n"),
-            "server error": (500, [], b""),
-        }
-        for name, (self.lapse.status, self.lapse.lines, self.lapse.end) in failures.items():
-            with self.subTest(name):
-                status, raw, _ = self.post()
-                self.assertEqual(status, 200)
-                message = json.loads(raw.strip().splitlines()[-1])
-                self.assertEqual(message["done"]["verdict"], "solid")
-
-    def test_lapse_down(self):
-        self.stop(self.lapse)
-        with self.subTest("the fallback runs"):
-            self.assertEqual(json.loads(self.post()[1])["done"]["verdict"], "solid")
-        with self.subTest("nothing to fall back to"):
-            self.assertIn("LAPSE", json.loads(self.post(sub_track=1)[1])["error"])
-        self.worker("""print('{"why": "no match"}')""")
-        with self.subTest("the fallback fails"):
-            done = json.loads(self.post()[1])["done"]
-            self.assertTrue(done.pop("why").endswith("; no match"))
-            self.assertEqual(done, {"verdict": "unsure", "offset_ms": 0, "ratio": 1.0, "parts": 1})
-        with self.subTest("version"):
-            self.assertEqual(self.get("/api/version")[0], 502)
-
-    def test_lapse_4xx_is_passed_on(self):
-        self.lapse.status = 404
-        self.assertEqual(self.post()[:2], (404, b'{"error": "not here"}'))
-        self.assertFalse(self.started.exists())
-
-    def test_explicit_choices_get_the_answer_of_lapse(self):
-        for changes in ({"sub_track": 0}, {"audio_track": 0}, {"reference": "QUJD"}, {"video": None},
-                        {"filename": "a.ass"}):
+    def test_requests_that_are_not_retimed_do_not_start_the_worker(self):
+        requests = {"sub_track": 0}, {"reference": "QUJD"}, {"video": None}, {"filename": "a.ass"}
+        for changes in requests:
             with self.subTest(changes):
-                self.assertEqual(self.post(**changes)[1], UNSURE_LINE)
+                status, raw, _ = self.post(**changes)
+                message = json.loads(raw)
+                self.assertEqual((status, message["done"]["verdict"], message["subtitle"]), (200, "unsure", None))
+                self.assertTrue(message["done"]["why"])
         self.assertFalse(self.started.exists())
+        lines = self.logged().splitlines()
+        self.assertEqual([line.split()[0] for line in lines], ["UNRESOLVED"] * len(requests))
 
-    def get(self, path):
-        connection = http.client.HTTPConnection("127.0.0.1", self.service.server_port, timeout=20)
-        self.addCleanup(connection.close)
-        connection.request("GET", path)
-        response = connection.getresponse()
-        return response.status, response.read()
+    def test_body_that_is_not_an_object(self):
+        for body in (b"[]", b"{", b"\xff"):
+            with self.subTest(body):
+                self.assertEqual(self.request("POST", "/api/sync", body),
+                                 (400, b'{"error": "send a json object"}'))
+        self.assertFalse(self.started.exists())
 
     def test_get(self):
-        self.assertEqual(self.get("/api/version"), (200, b'{"version": "lapse 2.6.1"}'))
-        self.assertEqual(self.get("/")[0], 404)
+        self.assertEqual(self.request("GET", "/api/version"), (200, b'{"version": "subtitle-sync"}'))
+        self.assertEqual(self.request("GET", "/")[0], 404)
 
     def test_bad_length(self):
         for header in ("", "Content-Length: x\r\n", "Content-Length: -1\r\n", "Content-Length: 20971521\r\n"):
             with self.subTest(header), socket.create_connection(self.service.server_address, timeout=5) as client:
                 client.sendall(f"POST /api/sync HTTP/1.1\r\nHost: x\r\n{header}\r\n".encode())
                 self.assertTrue(client.recv(100).startswith(b"HTTP/1.1 400 "))
-        self.assertEqual(self.lapse.bodies, [])
+        self.assertFalse(self.started.exists())
 
     def open_stream(self):
         body = json.dumps({"video": "/v.mkv", "subtitle": "", "filename": "a.srt"}).encode()

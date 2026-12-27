@@ -10,6 +10,10 @@ MIN_SHARE = .10  # pairs that agree with the time model, as a share of the subti
 MIN_AGREE = .5  # the same pairs, as a share of all pairs; measured on right results: .58 and up
 JUMP = .6  # seconds
 MAX_JUMPS = 7  # measured: wrong results started at 9 jumps; one correct file has 11 and stays unresolved
+# Agreement is the correlation of "a cue is shown" with "a word is spoken". Undamaged files gained at most .024, except
+# two that were clearly off (.15 and .20); a repaired .5 s error on good files gained at least .038.
+MIN_GAIN = .03
+MAX_DROP = .08  # in one section; right repairs that pass MIN_GAIN lost at most .07
 
 NOT_SPOKEN = re.compile(r"<[^>]+>|\{[^}]*\}|\[[^\]]*\]|\([^)]*\)|♪[^♪]*♪|♪|^\w+:|^\s*-", re.M)
 
@@ -217,3 +221,33 @@ def retime(ref, sub, embed):
         times.append((float(new[i]), float(new_end)))
     return times, {"pairs": len(a), "share": round(share, 2), "parts": len(fit), "ratio": float(ratio),
                    "offset_ms": round(float(np.median(new - old) * 1000))}
+
+
+def check(speech, old, new):
+    """Raise Unsure unless the new times fit the speech clearly better than the old ones. All are [(start_s, end_s)].
+
+    A stretch that was already out of sync can stay wrong or get worse while the rest is repaired: its agreement cannot
+    fall much further.
+    """
+    rate, section = 20, 300 * 20  # steps per second and per section
+    size = round(max(end for times in (speech, old, new) for _, end in times) * rate) + 1
+
+    def mask(times):
+        out = np.zeros(size, bool)
+        for start, end in times:
+            out[max(0, round(start * rate)):max(0, round(end * rate))] = True
+        return out
+
+    def agreement(a, b):
+        return 0.0 if a.min() == a.max() or b.min() == b.max() else float(np.corrcoef(a, b)[0, 1])
+
+    said, before, after = mask(speech), mask(old), mask(new)
+    was, now = agreement(before, said), agreement(after, said)
+    if now - was < MIN_GAIN:
+        raise Unsure(f"the new times do not fit the speech clearly better: {now:.3f}, before {was:.3f}")
+    last = max(0, size - section)  # a short section at the end would give false alarms
+    for first in (*range(0, last, section // 2), last):
+        part = slice(first, first + section)
+        was, now = agreement(before[part], said[part]), agreement(after[part], said[part])
+        if was - now > MAX_DROP:
+            raise Unsure(f"a part of the file would fit the speech worse: {now:.3f}, before {was:.3f}")

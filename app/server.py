@@ -1,7 +1,9 @@
-"""LAPSE's HTTP API: forwards each sync to LAPSE and retimes the subtitle itself when LAPSE is not sure."""
+"""Speaks LAPSE's HTTP API, because Bazarr's client for it is the caller.
+
+Retimes a subtitle to the speech in its video, or says why it left it alone.
+"""
 import base64
 import contextlib
-import http.client
 import http.server
 import json
 import os
@@ -12,16 +14,12 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.parse
 
 import srt
 
 MAX_BODY = 20 * 1024 * 1024  # same as LAPSE
-CONNECT_TIMEOUT = 10
-# LAPSE sends a line every second. Bazarr gives up after 30 s without a byte, so give up on LAPSE before that.
-READ_TIMEOUT = 25
 WORKER = str(pathlib.Path(__file__).with_name("worker.py"))
-WORKER_TIMEOUT = 1800
+WORKER_TIMEOUT = 3000  # a 4K film took 1471 s; Bazarr gives up after 3600 s
 
 worker_lock = threading.Lock()
 
@@ -32,21 +30,6 @@ class ClientGone(Exception):
 
 class Failed(Exception):
     """The subtitle was not retimed; the message is the reason."""
-
-
-@contextlib.contextmanager
-def lapse(method, path, body=None):
-    """Send a request to LAPSE and give its response. Leaving the block hangs up, which makes LAPSE stop."""
-    url = urllib.parse.urlsplit(os.environ["LAPSE_URL"])
-    connection = http.client.HTTPConnection(url.netloc, timeout=CONNECT_TIMEOUT)
-    try:
-        connection.connect()
-        connection.sock.settimeout(READ_TIMEOUT)
-        connection.request(method, url.path.rstrip("/") + path, body, {"Content-Type": "application/json"})
-        with connection.getresponse() as response:
-            yield response
-    finally:
-        connection.close()
 
 
 def run_worker(body, heartbeat):
@@ -96,7 +79,7 @@ def retime(body, subtitle, heartbeat):
             times = [(int(start), int(end)) for start, end in answer["times"]]
             result = {"offset_ms": int(answer["offset_ms"]), "ratio": float(answer["ratio"]),
                       "parts": int(answer["parts"]), "pairs": int(answer["pairs"]),
-                      "share": float(answer["share"]), "source": str(answer["source"])}
+                      "share": float(answer["share"])}
     except (AttributeError, KeyError, OverflowError, TypeError, ValueError):
         raise unusable from None
     if why is not None:
@@ -123,12 +106,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path != "/api/version":
             return self.answer(404, b'{"error": "not found"}')
-        try:
-            with lapse("GET", self.path) as response:
-                status, body = response.status, response.read()
-        except (OSError, http.client.HTTPException):
-            status, body = 502, b'{"error": "LAPSE is unreachable"}'
-        self.answer(status, body)
+        self.answer(200, b'{"version": "subtitle-sync"}')
 
     def do_POST(self):
         if self.path != "/api/sync":
@@ -147,79 +125,42 @@ class Handler(http.server.BaseHTTPRequestHandler):
             request = json.loads(body)
         except ValueError:
             request = None
-        self.sync(body, request if isinstance(request, dict) else {})  # LAPSE answers a bad request with 400
+        if not isinstance(request, dict):
+            return self.answer(400, b'{"error": "send a json object"}')
+        self.sync(body, request)
 
     def sync(self, body, request):
         began = time.monotonic()
         name = {"file": request.get("filename"), "video": request.get("video")}
         self.streaming = False
-        said = "no answer yet"
 
         def unresolved(why):
-            log("UNRESOLVED", **name, lapse=said, why=why, seconds=round(time.monotonic() - began))
+            log("UNRESOLVED", **name, why=why, seconds=round(time.monotonic() - began))
 
         try:
-            line = done = refusal = None
             try:
-                with lapse("POST", "/api/sync", body) as response:
-                    if 400 <= response.status < 500:
-                        refusal = response.status, response.read(), response.getheader("Content-Type")
-                    elif response.status != 200:
-                        raise http.client.HTTPException(f"HTTP {response.status}")
-                    else:
-                        line, message = self.forward(response)
-                        done = message.get("done")
-                        said = (f"{done.get('verdict')}: {done.get('why') or 'no reason given'}" if done
-                                else f"error: {message['error']}")
-            except (OSError, ValueError, http.client.HTTPException) as e:
-                said = f"error: LAPSE failed: {e or type(e).__name__}"
-
-            if refusal:
-                said = f"error: HTTP {refusal[0]}"
-                self.answer(*refusal)
-                return unresolved("LAPSE refused the request")
-            if done and done.get("verdict") == "solid":
-                self.finish_stream(line)
-                return log("LAPSE_SOLID", **name)
-            if not (request.get("video") and str(request.get("filename")).lower().endswith(".srt")
-                    and all(request.get(key) is None for key in ("reference", "audio_track", "sub_track"))):
-                self.finish_stream(line or json.dumps({"error": said}).encode() + b"\n")
-                return unresolved("only an .srt file without a chosen reference or track is retimed")
-
-            try:
+                if not (request.get("video") and str(request.get("filename")).lower().endswith(".srt")
+                        and request.get("reference") is None and request.get("sub_track") is None):
+                    raise Failed("only an .srt file with a video and without a chosen reference is retimed")
                 result, subtitle = retime(body, request.get("subtitle"), lambda: self.send(b"\n"))
             except Failed as e:
-                lapse_why = done.get("why") if done else said
-                done = done or {"verdict": "unsure", "offset_ms": 0, "ratio": 1.0, "parts": 1}
-                done["why"] = f"{lapse_why}; {e}" if lapse_why else str(e)
+                done = {"verdict": "unsure", "offset_ms": 0, "ratio": 1.0, "parts": 1, "why": str(e)}
                 self.finish_stream(json.dumps({"done": done, "subtitle": None}).encode() + b"\n")
                 return unresolved(str(e))
-            pairs, share, source = result.pop("pairs"), result.pop("share"), result.pop("source")
+            pairs, share = result.pop("pairs"), result.pop("share")
             self.finish_stream(json.dumps({
-                "done": {"verdict": "solid", **result, "why": None, "reference": source},
+                "done": {"verdict": "solid", **result, "why": None, "reference": "transcript"},
                 "subtitle": base64.b64encode(subtitle).decode()}).encode() + b"\n")
-            log("RETIMED", **name, reference=source, pairs=pairs, share=round(share, 2), parts=result["parts"],
+            log("RETIMED", **name, pairs=pairs, share=round(share, 2), parts=result["parts"],
                 seconds=round(time.monotonic() - began))
         except ClientGone:
             unresolved("the client left")
 
-    def forward(self, response):
-        """Pass LAPSE's lines on, up to its last one. Return that one, as it came and parsed."""
-        while line := response.readline():
-            if line.strip():
-                message = json.loads(line)
-                if not isinstance(message, dict):
-                    raise ValueError("a line is not a JSON object")
-                if message.get("done") or "error" in message:
-                    return line, message
-            self.send(line)
-        raise http.client.HTTPException("the stream ended without a result")
-
-    def answer(self, status, body, content_type="application/json"):
+    def answer(self, status, body):
         """Send a whole response that is not a stream."""
         with contextlib.suppress(OSError):  # the client left, so nobody is waiting for it
             self.send_response(status)
-            self.send_header("Content-Type", content_type or "application/json")
+            self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Connection", "close")
             self.end_headers()
@@ -246,7 +187,5 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    if not os.environ.get("LAPSE_URL"):
-        sys.exit("LAPSE_URL is not set")
     sys.stdout.reconfigure(errors="backslashreplace")  # a file name can hold characters that cannot be printed
     http.server.ThreadingHTTPServer(("", 8080), Handler).serve_forever()

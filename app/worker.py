@@ -10,7 +10,6 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
 import traceback
 import urllib.request
 
@@ -26,8 +25,6 @@ ASR_MODEL = f"{MODELS}/cohere-transcribe-2.0-Q8_0-c5ee570.gguf"
 RATE = 16000
 MIN_COVERAGE = .75  # of the audio; the lowest value measured on good transcripts is .92
 
-TEXT_CODECS = {"subrip", "ass", "ssa", "mov_text", "webvtt"}
-NOT_FULL = re.compile("forced|sign|song|karaoke|lyric|comment|wymuszon", re.I)
 NOT_DIALOGUE = re.compile("comment|descri", re.I)
 
 # Name in Sonarr and Radarr: (code for the model, language tags in video files)
@@ -57,47 +54,16 @@ def flagged(stream, *names):
     return any(stream.get("disposition", {}).get(name) for name in names)
 
 
-def read_streams(video):
-    result = subprocess.run(["ffprobe", "-v", "error", "-show_streams", "-of", "json", video],
+def ffprobe(video, *options):
+    result = subprocess.run(["ffprobe", "-v", "error", *options, "-of", "json", video],
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
     if result.returncode:
         raise Unsure("ffprobe cannot read the video")
-    return json.loads(result.stdout)["streams"]
+    return json.loads(result.stdout)
 
 
 def read_cues(raw):
     return [(start / 1000, end / 1000, text) for start, end, text in srt.parse(raw)]
-
-
-def text_tracks(streams):
-    """Return the subtitle streams that can hold the full dialogue as text."""
-    return [stream for stream in streams
-            if stream.get("codec_type") == "subtitle" and stream.get("codec_name") in TEXT_CODECS
-            and not flagged(stream, "forced", "comment") and not NOT_FULL.search(tag(stream, "title"))]
-
-
-def embedded_reference(video, streams, sub):
-    """Return (cues, source) of the fullest embedded text track, or None when there is no full one."""
-    tracks = text_tracks(streams)
-    if not tracks:
-        return None
-    with tempfile.TemporaryDirectory() as directory:
-        paths = [f"{directory}/{track['index']}.srt" for track in tracks]
-        command = ["ffmpeg", "-v", "error", "-i", video]
-        for track, path in zip(tracks, paths):
-            command += ["-map", f"0:{track['index']}", "-c:s", "srt", path]
-        if subprocess.run(command, stdin=subprocess.DEVNULL).returncode:
-            raise Unsure("ffmpeg cannot read the embedded subtitles")
-        found = []
-        for path in paths:
-            with open(path, "rb") as file:
-                found.append(read_cues(file.read()))
-    lines = [timefit.units(cues)[1] for cues in found]
-    best = lines.index(max(lines))
-    if lines[best] < timefit.units(sub)[1] / 2:
-        return None
-    track = tracks[best]
-    return found[best], f"embedded track {track['index']} ({tag(track, 'language') or 'und'})"
 
 
 def original_language(video):
@@ -133,36 +99,52 @@ def audio_track(streams, tags):
 
 
 def read_audio(video, index):
-    # Raw PCM has no timestamps: fill a late start and holes with silence, or every later word is too early.
+    # Raw PCM has no timestamps: fill holes with silence, or every later word is too early. No first_pts: ffmpeg applies
+    # it again at every change of the audio format, and every later word would be too late.
     command = ["ffmpeg", "-v", "error", "-i", video, "-map", f"0:{index}",
-               "-af", "aresample=async=1:first_pts=0", "-ac", "1", "-ar", str(RATE), "-f", "f32le", "-"]
+               "-af", "aresample=async=1", "-ac", "1", "-ar", str(RATE), "-f", "f32le", "-"]
     result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
     if result.returncode:
         raise Unsure("ffmpeg cannot read the audio")
     return np.frombuffer(result.stdout, np.float32)
 
 
+def late_start(video, streams, index):
+    """Return how many seconds after the video file the audio stream starts; read_audio leaves that silence out."""
+    starts = {stream["index"]: float(stream.get("start_time", 0)) for stream in streams
+              if stream.get("codec_type") in ("audio", "video")}
+    # ffprobe reads only the first 5 MB for start_time. A stream that starts later gets the start of the file, so look
+    # at its first packet too. The later one is right: a packet can begin with samples that the decoder drops.
+    packets = ffprobe(video, "-select_streams", str(index), "-read_intervals", "%+#1",
+                      "-show_entries", "packet=pts_time")["packets"]
+    start = max([starts[index], *(float(packet["pts_time"]) for packet in packets if "pts_time" in packet)])
+    return start - min(starts.values())
+
+
 def cues_of(words):
-    """Join words into cues that end at a pause, at the end of a sentence or after about 70 characters."""
+    """Join words, [(start_s, end_s, text)], into cues.
+
+    A cue ends at a pause, at the end of a sentence or after about 70 characters.
+    """
     groups = []
     for word in words:
         group = groups[-1] if groups else None
-        if (not group or word.t0_ms - group[-1].t1_ms > 700 or len(" ".join(w.text for w in group)) > 70
-                or re.search(r"[.?!。？！]\s*$", group[-1].text)):
+        if (not group or word[0] - group[-1][1] > .7 or len(" ".join(w[2] for w in group)) > 70
+                or re.search(r"[.?!。？！]\s*$", group[-1][2])):
             groups.append([word])
         else:
             group.append(word)
-    return [(group[0].t0_ms / 1000, group[-1].t1_ms / 1000, " ".join(word.text.strip() for word in group))
-            for group in groups]
+    return [(group[0][0], group[-1][1], " ".join(word[2].strip() for word in group)) for group in groups]
 
 
 def transcribe(video, streams):
-    """Return the dialogue in the original language as cues."""
+    """Return the words of the dialogue in the original language, [(start_s, end_s, text)]."""
     language = original_language(video)
     if language not in LANGUAGES:
         raise Unsure(f"the speech model does not know the original language, {language}")
     code, tags = LANGUAGES[language]
-    pcm = read_audio(video, audio_track(streams, tags))
+    index = audio_track(streams, tags)
+    pcm = read_audio(video, index)
 
     import transcribe_cpp as T
     with T.Model(ASR_MODEL, backend="vulkan") as model, model.session() as session:
@@ -179,7 +161,8 @@ def transcribe(video, streams):
     end = result.words[-1].t1_ms / 1000
     if end < MIN_COVERAGE * seconds:
         raise Unsure(f"the transcript covers only {end / seconds:.0%} of the audio")
-    return cues_of(result.words)
+    late = late_start(video, streams, index)
+    return [(word.t0_ms / 1000 + late, word.t1_ms / 1000 + late, word.text) for word in result.words]
 
 
 @functools.cache
@@ -223,15 +206,15 @@ def work(request):
     order = sorted(range(len(cues)), key=lambda i: cues[i][0])
     sub = [cues[i] for i in order]
 
-    streams = read_streams(video)
-    found = None if request.get("no_embedded") else embedded_reference(video, streams, sub)
-    ref, source = found or (transcribe(video, streams), "transcript")
-    fitted, info = timefit.retime(sorted(ref, key=lambda cue: cue[0]), sub, embed)
+    words = transcribe(video, ffprobe(video, "-show_streams")["streams"])
+    fitted, info = timefit.retime(sorted(cues_of(words), key=lambda cue: cue[0]), sub, embed)
 
     times = [None] * len(cues)
     for i, (start, end) in zip(order, fitted):
         times[i] = (round(start * 1000), round(end * 1000))
-    return {"times": times, **info, "source": source}
+    timefit.check([word[:2] for word in words], [cue[:2] for cue in cues],
+                  [(start / 1000, end / 1000) for start, end in times])
+    return {"times": times, **info}
 
 
 def main():
