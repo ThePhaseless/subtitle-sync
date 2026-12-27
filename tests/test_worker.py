@@ -102,7 +102,11 @@ class Job(unittest.TestCase):
         out, self.stderr = io.StringIO(), io.StringIO()
         with mock.patch.object(sys, "stdin", stdin), contextlib.redirect_stdout(out), \
                 contextlib.redirect_stderr(self.stderr):
-            worker.main()
+            try:
+                worker.main()
+                self.code = 0
+            except SystemExit as e:
+                self.code = e.code
         self.assertEqual(out.getvalue().count("\n"), 1)
         self.assertNotIn(MARKER, out.getvalue() + self.stderr.getvalue())
         return json.loads(out.getvalue())
@@ -113,22 +117,29 @@ class Job(unittest.TestCase):
         error = [abs(new[0] / 1000 - cue[0]) for new, cue in zip(result["times"], self.dialogue, strict=True)]
         self.assertGreaterEqual(np.mean(np.array(error) < .5), .95)
 
-    def assert_refused(self, result, reason):
+    def assert_refused(self, result, reason, warning=False):
         self.assertEqual(list(result), ["why"])
+        self.assertEqual(self.code, 2 if warning else 0)
         self.assertRegex(result["why"], reason)
 
 
 class BadRequest(Job):
     def test_malformed_stamp_is_refused_before_ffprobe(self):
         self.subtitle += b"401\n00:59:02 --> 00:59:04\nx\n"
-        self.assert_refused(self.run_worker(), "^ValueError: 1 timing line cannot be read$")
-        self.assertIn("Traceback", self.stderr.getvalue())
+        self.assert_refused(self.run_worker(), "^invalid timestamps: 1$", warning=True)
+        self.assertEqual(self.stderr.getvalue(), "")
         self.assertEqual(self.commands, [])
 
+    def test_unexpected_error_ends_with_a_trace_and_exit_code_1(self):
+        with mock.patch.object(worker, "work", side_effect=KeyError("x")):
+            self.run_worker()
+        self.assertEqual(self.code, 1)
+        self.assertIn("Traceback", self.stderr.getvalue())
+
     def test_video_must_be_an_absolute_path_to_a_file(self):
-        self.assert_refused(self.run_worker(video="-i.mkv"), "video")
+        self.assert_refused(self.run_worker(video="-i.mkv"), "video not found: -i.mkv", warning=True)
         with mock.patch.object(worker.os.path, "isfile", return_value=False):
-            self.assert_refused(self.run_worker(), "video")
+            self.assert_refused(self.run_worker(), "video not found", warning=True)
         self.assertEqual(self.commands, [])
 
 
@@ -144,12 +155,12 @@ class Transcription(Job):
 
     def test_transcript_that_does_not_match_is_refused(self):
         self.words = to_words(test_timefit.dialogue(2))
-        self.assert_refused(self.run_worker(), "matching lines")
+        self.assert_refused(self.run_worker(), "too few matches")
 
     def test_good_subtitle_stays_as_it_is(self):
         self.subtitle = to_srt(self.dialogue)
         self.streams.append(stream(2, "subtitle", "subrip", "eng"))  # embedded tracks are not a reference
-        self.assert_refused(self.run_worker(), "clearly better")
+        self.assert_refused(self.run_worker(), "no improvement")
         self.assertEqual(set(self.commands), {"ffprobe"})
 
     def test_late_audio_moves_the_words(self):
@@ -187,13 +198,13 @@ class Transcription(Job):
         self.items = {"sonarr": urllib.error.URLError("refused"), "radarr": [SERIES]}
         self.assertEqual(worker.original_language("/media/Series/Show/e1.mkv"), "English")
         self.items["radarr"] = []
-        self.assert_refused(self.run_worker(), "Sonarr failed: .*refused")
+        self.assert_refused(self.run_worker(), "sonarr: .*refused", warning=True)
 
     def test_unknown_video_and_language_are_refused_before_audio_is_read(self):
         self.items["sonarr"] = [{**SERIES, "originalLanguage": {"name": "Russian"}}]
         self.assert_refused(self.run_worker(), "Russian")
         self.items["sonarr"] = []
-        self.assert_refused(self.run_worker(), "original language")
+        self.assert_refused(self.run_worker(), "original language unknown", warning=True)
         self.read_audio.assert_not_called()
 
     def test_audio_track(self):
@@ -213,7 +224,7 @@ class Transcription(Job):
 
     def test_truncated_output_without_a_result_is_refused(self):
         self.error = Truncated()
-        self.assert_refused(self.run_worker(), "^the transcription stopped and kept no text$")
+        self.assert_refused(self.run_worker(), "^transcription aborted$", warning=True)
 
     def test_incomplete_transcript_is_refused(self):
         self.words = [word for word in self.words if word.t1_ms < AUDIO_SECONDS * 500]

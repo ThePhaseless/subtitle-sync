@@ -92,7 +92,7 @@ class Retime(unittest.TestCase):
             timefit.retime(self.ref, dialogue(2), embed)
 
     def test_ten_cues_are_refused(self):
-        with self.assertRaisesRegex(timefit.Unsure, "matching lines"):
+        with self.assertRaisesRegex(timefit.Unsure, "too few matches"):
             timefit.retime(self.ref, self.ref[:10], embed)
 
     def test_fragment_is_refused(self):
@@ -102,7 +102,7 @@ class Retime(unittest.TestCase):
     def test_small_share_is_refused(self):
         other = [(start + 1, end + 1, text) for start, end, text in dialogue(2) + dialogue(3)]
         sub = sorted(self.ref[::16] + other)
-        with self.assertRaisesRegex(timefit.Unsure, "% of the lines"):
+        with self.assertRaisesRegex(timefit.Unsure, "low agreement: .*% of lines"):
             timefit.retime(self.ref, sub, embed)
 
     def test_section_with_too_few_pairs_for_its_own_piece_is_refused(self):
@@ -110,7 +110,7 @@ class Retime(unittest.TestCase):
         # A cut every 13 lines, and only 6 of those lines match: a piece needs at least 6 pairs.
         sub = [(start + 7 * (i // 13), end + 7 * (i // 13), text if i % 13 < 6 else other[i][2])
                for i, (start, end, text) in enumerate(ref)]
-        with self.assertRaisesRegex(timefit.Unsure, "of .* matching lines agree"):
+        with self.assertRaisesRegex(timefit.Unsure, "low agreement: .* of .* matches"):
             timefit.retime(ref, sub, embed)
 
     def test_no_usable_text_is_refused(self):
@@ -128,7 +128,7 @@ class Retime(unittest.TestCase):
         self.assertEqual(info["parts"], 8)
 
     def test_more_than_seven_jumps_are_refused(self):
-        with self.assertRaisesRegex(timefit.Unsure, "9 jumps"):
+        with self.assertRaisesRegex(timefit.Unsure, "too many jumps: 9"):
             timefit.retime(self.ref, self.cut_every(40), embed)
 
     def test_changed_order_is_refused(self):
@@ -163,13 +163,13 @@ class Check(unittest.TestCase):
         late = self.moved(lambda t: 2)
         for name, old, new in (("same", self.speech, self.speech), ("worse", self.speech, late),
                                ("still wrong", late, self.moved(lambda t: 2.01)), ("no speech", late, late)):
-            with self.subTest(name), self.assertRaisesRegex(timefit.Unsure, "clearly better"):
+            with self.subTest(name), self.assertRaisesRegex(timefit.Unsure, "no improvement"):
                 timefit.check([(0, 1)] if name == "no speech" else self.speech, old, new)
 
     def test_one_worse_section_is_refused(self):
         end = self.speech[-1][1]
         for name, first, last in (("start", 0, 300), ("middle", 700, 1000), ("end", end - 300, end)):
-            with self.subTest(name), self.assertRaisesRegex(timefit.Unsure, "a part of the file"):
+            with self.subTest(name), self.assertRaisesRegex(timefit.Unsure, "section regression"):
                 timefit.check(self.speech, self.moved(lambda t: 0 if first <= t <= last else 2),
                               self.moved(lambda t: 4 if first <= t <= last else 0))
 
@@ -218,7 +218,7 @@ class Srt(unittest.TestCase):
     def test_malformed_stamp_is_refused(self):
         good = b"1\n00:00:01,000 --> 00:00:02,000\na\n\n2\n%s\nb\n\n3\n00:02:00,000 --> 00:02:01,000\nc\n"
         for stamp in (b"00:01:02 --> 00:01:04", b"00:01:02:500 --> 00:01:04:000", b"00:01:02,500 --> 00:01:04,0000"):
-            with self.subTest(stamp), self.assertRaisesRegex(ValueError, "1 timing line cannot be read"):
+            with self.subTest(stamp), self.assertRaisesRegex(ValueError, "invalid timestamps: 1"):
                 srt.parse(good % stamp)
 
 

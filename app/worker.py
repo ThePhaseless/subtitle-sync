@@ -46,6 +46,10 @@ LANGUAGES = {
 }
 
 
+class BadInput(Unsure):
+    """The file or a service this job needs has a problem, so somebody should look at it."""
+
+
 def tag(stream, name):
     return stream.get("tags", {}).get(name, "")
 
@@ -58,12 +62,15 @@ def ffprobe(video, *options):
     result = subprocess.run(["ffprobe", "-v", "error", *options, "-of", "json", video],
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
     if result.returncode:
-        raise Unsure("ffprobe cannot read the video")
+        raise BadInput("video unreadable")
     return json.loads(result.stdout)
 
 
 def read_cues(raw):
-    return [(start / 1000, end / 1000, text) for start, end, text in srt.parse(raw)]
+    try:
+        return [(start / 1000, end / 1000, text) for start, end, text in srt.parse(raw)]
+    except ValueError as e:
+        raise BadInput(str(e)) from None
 
 
 def original_language(video):
@@ -77,12 +84,12 @@ def original_language(video):
             with urllib.request.urlopen(request, timeout=30) as response:
                 items = json.load(response)
         except (OSError, ValueError, http.client.HTTPException) as e:  # the other one may still know the video
-            failed += f"; {name.capitalize()} failed: {e or type(e).__name__}"
+            failed += f"; {name}: {e or type(e).__name__}"
             continue
         for item in items:
             if video.startswith(item["path"].rstrip("/") + "/"):
                 return item["originalLanguage"]["name"].split(" (")[0]
-    raise Unsure("Sonarr and Radarr do not know the original language of this video" + failed)
+    raise BadInput("original language unknown" + failed)
 
 
 def audio_track(streams, tags):
@@ -95,7 +102,7 @@ def audio_track(streams, tags):
             return track["index"]
     if len(tracks) == 1 and tag(tracks[0], "language") in ("", "und"):
         return tracks[0]["index"]
-    raise Unsure("no audio track is marked as the original language")
+    raise Unsure("no audio track in the original language")
 
 
 def read_audio(video, index):
@@ -105,7 +112,7 @@ def read_audio(video, index):
                "-af", "aresample=async=1", "-ac", "1", "-ar", str(RATE), "-f", "f32le", "-"]
     result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
     if result.returncode:
-        raise Unsure("ffmpeg cannot read the audio")
+        raise BadInput("audio unreadable")
     return np.frombuffer(result.stdout, np.float32)
 
 
@@ -141,7 +148,7 @@ def transcribe(video, streams):
     """Return the words of the dialogue in the original language, [(start_s, end_s, text)]."""
     language = original_language(video)
     if language not in LANGUAGES:
-        raise Unsure(f"the speech model does not know the original language, {language}")
+        raise Unsure(f"unsupported language: {language}")
     code, tags = LANGUAGES[language]
     index = audio_track(streams, tags)
     pcm = read_audio(video, index)
@@ -155,12 +162,12 @@ def transcribe(video, streams):
     seconds = len(pcm) / RATE
     del pcm  # up to 1 GB, and the embedding needs the memory
     if result is None:
-        raise Unsure("the transcription stopped and kept no text")
+        raise BadInput("transcription aborted")
     if not result.words:
-        raise Unsure("the transcript is empty")
+        raise Unsure("empty transcript")
     end = result.words[-1].t1_ms / 1000
     if end < MIN_COVERAGE * seconds:
-        raise Unsure(f"the transcript covers only {end / seconds:.0%} of the audio")
+        raise Unsure(f"incomplete transcript: {end / seconds:.0%}")
     late = late_start(video, streams, index)
     return [(word.t0_ms / 1000 + late, word.t1_ms / 1000 + late, word.text) for word in result.words]
 
@@ -202,7 +209,7 @@ def work(request):
     cues = read_cues(base64.b64decode(request["subtitle"]))
     video = request["video"]
     if not os.path.isabs(video) or not os.path.isfile(video):  # it becomes an argument of ffmpeg
-        raise Unsure("the video is not an absolute path to a file")
+        raise BadInput(f"video not found: {video}")
     order = sorted(range(len(cues)), key=lambda i: cues[i][0])
     sub = [cues[i] for i in order]
 
@@ -218,14 +225,16 @@ def work(request):
 
 
 def main():
+    code = 0
     try:
         result = work(json.load(sys.stdin.buffer))
     except Unsure as e:
-        result = {"why": str(e)}
+        result, code = {"why": str(e)}, 2 if isinstance(e, BadInput) else 0  # LEVELS in server.py
     except Exception as e:
         traceback.print_exc()
-        result = {"why": f"{type(e).__name__}: {e}"}
+        result, code = {"why": f"{type(e).__name__}: {e}"}, 1
     print(json.dumps(result))
+    sys.exit(code)
 
 
 if __name__ == "__main__":
