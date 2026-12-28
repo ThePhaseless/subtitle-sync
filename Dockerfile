@@ -1,5 +1,5 @@
 # Not 3.15 yet: onnxruntime has no wheel for it.
-FROM python:3.14-slim-trixie@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0
+FROM python:3.15-slim-trixie@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl ffmpeg libvulkan1 mesa-vulkan-drivers tini \
     && rm -rf /var/lib/apt/lists/*
